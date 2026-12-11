@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Node monitor — packet v1</title>
+<style>
+  :root{
+    --ink:#0F1B2B; --soft:#5A6E86; --page:#E6EBF1; --panel:#FBFCFD;
+    --rule:#C3CEDA; --live:#2E7D4F; --dead:#8C2F39; --accent:#C98A10;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ color-scheme:dark;
+      --ink:#E6EDF5; --soft:#8FA3BA; --page:#0B1420; --panel:#121E2C;
+      --rule:#2A3B4F; --live:#5FBF8A; --dead:#E0737D; --accent:#F5C542; }
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{
+    background:var(--page); color:var(--ink); overflow:hidden;
+    font-family:'Segoe UI',-apple-system,Roboto,sans-serif;
+    display:flex; flex-direction:column; gap:14px; padding:18px 22px;
+  }
+  header{display:flex; align-items:center; gap:16px}
+  h1{font-size:21px; font-weight:600; letter-spacing:.005em}
+  .status{
+    display:flex; align-items:center; gap:8px; font-size:14px; color:var(--soft);
+    margin-left:auto;
+  }
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--soft)}
+  body.live .dot{background:var(--live)}
+  body.live .status{color:var(--live)}
+  button{
+    font:inherit; font-size:15px; font-weight:500; padding:9px 18px;
+    border:1px solid var(--rule); border-radius:3px; cursor:pointer;
+    background:var(--panel); color:var(--ink);
+  }
+  button:hover{border-color:var(--ink)}
+  button:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+
+  .grid{flex:1 1 auto; display:grid; gap:14px;
+        grid-template-columns:repeat(3,1fr); grid-template-rows:repeat(2,1fr)}
+  .cell{
+    background:var(--panel); border:1px solid var(--rule); border-radius:3px;
+    padding:18px 20px; display:flex; flex-direction:column; justify-content:center;
+  }
+  .cell h2{font-size:14px; font-weight:500; color:var(--soft)}
+  .cell .v{
+    font-size:clamp(34px,6vw,64px); font-weight:600; line-height:1.05;
+    margin-top:6px; font-variant-numeric:tabular-nums;
+  }
+  .cell .v small{font-size:.35em; font-weight:400; color:var(--soft); margin-left:6px}
+
+  .raw{
+    background:var(--panel); border:1px solid var(--rule); border-radius:3px;
+    padding:12px 16px; font-size:14px; color:var(--soft);
+  }
+  .raw b{color:var(--accent); font-weight:600}
+  .bytes{
+    font-family:'Cascadia Mono',Consolas,monospace; font-size:17px;
+    color:var(--ink); letter-spacing:.14em; margin-top:4px; word-break:break-all;
+  }
+  .note{font-size:13px; color:var(--soft)}
+  .warn{color:var(--dead)}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Node monitor</h1>
+  <button id="connect">Connect to Arduino</button>
+  <button id="demo">Demo without hardware</button>
+  <span class="status"><span class="dot"></span><span id="state">not connected</span></span>
+</header>
+
+<div class="grid">
+  <div class="cell"><h2>Temperature</h2><div class="v" id="temp">—<small>°C</small></div></div>
+  <div class="cell"><h2>Humidity</h2><div class="v" id="hum">—<small>%</small></div></div>
+  <div class="cell"><h2>Station pressure</h2><div class="v" id="press">—<small>hPa</small></div></div>
+  <div class="cell"><h2>Wind speed</h2><div class="v" id="wind">—<small>m/s</small></div></div>
+  <div class="cell"><h2>Rain</h2><div class="v" id="rain">—<small>in</small></div></div>
+  <div class="cell"><h2>Packet</h2><div class="v" id="count">—</div></div>
+</div>
+
+<div class="raw">
+  <span>Raw packet <b>11 bytes</b>, decoded below &nbsp;·&nbsp; <span id="meta">waiting</span></span>
+  <div class="bytes" id="bytes">—</div>
+  <div class="note" id="note"></div>
+</div>
+
+<script>
+/* Decodes packet v1 from docs/packet-format.md
+   version(1) counter(2) temp(2,signed,/10) humidity(1)
+   wind(2,/10) tips(2) pressure(1,+850)   = 11 bytes, big-endian */
+
+const EXPECTED_VERSION = 1;
+const PACKET_BYTES = 11;
+const el = id => document.getElementById(id);
+
+function decode(bytes){
+  if (bytes.length !== PACKET_BYTES) throw new Error(`expected 11 bytes, got ${bytes.length}`);
+  const v = new DataView(new Uint8Array(bytes).buffer);
+  const version = v.getUint8(0);
+  if (version !== EXPECTED_VERSION) throw new Error(`unknown packet version ${version}`);
+  return {
+    version,
+    counter : v.getUint16(1, false),          // false = big-endian
+    tempC   : v.getInt16(3, false) / 10,      // signed, scale 10
+    humidity: v.getUint8(5),
+    windMs  : v.getUint16(6, false) / 10,
+    tips    : v.getUint16(8, false),
+    pressHpa: v.getUint8(10) + 850            // offset 850
+  };
+}
+
+function show(r, hex){
+  el('temp').innerHTML  = r.tempC.toFixed(1) + '<small>°C</small>';
+  el('hum').innerHTML   = r.humidity + '<small>%</small>';
+  el('press').innerHTML = r.pressHpa + '<small>hPa</small>';
+  el('wind').innerHTML  = r.windMs.toFixed(1) + '<small>m/s</small>';
+  el('rain').innerHTML  = (r.tips * 0.011).toFixed(2) + '<small>in</small>';
+  el('count').textContent = r.counter.toLocaleString();
+  el('bytes').textContent = hex.match(/.{1,2}/g).join(' ').toUpperCase();
+  el('meta').textContent = `v${r.version} · ${r.tips} tips · ${new Date().toLocaleTimeString()}`;
+  el('note').textContent = '';
+  el('note').classList.remove('warn');
+}
+
+function fail(msg){
+  el('note').textContent = msg;
+  el('note').classList.add('warn');
+}
+
+function handleLine(line){
+  const hex = line.trim();
+  if (!/^[0-9a-fA-F]{22}$/.test(hex)) return;          // ignore anything else
+  const bytes = hex.match(/.{2}/g).map(h => parseInt(h, 16));
+  try { show(decode(bytes), hex); }
+  catch (e) { el('bytes').textContent = hex.toUpperCase(); fail(e.message); }
+}
+
+/* ---- serial ---- */
+el('connect').onclick = async () => {
+  if (!('serial' in navigator)){
+    fail('This browser has no Web Serial support. Use Chrome or Edge, or press Demo.');
+    return;
+  }
+  try{
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    document.body.classList.add('live');
+    el('state').textContent = 'connected';
+    const reader = port.readable
+      .pipeThrough(new TextDecoderStream())
+      .getReader();
+    let buf = '';
+    while (true){
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0){
+        handleLine(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+      }
+    }
+    document.body.classList.remove('live');
+    el('state').textContent = 'disconnected';
+  } catch(e){
+    fail('Could not open the port: ' + e.message);
+  }
+};
+
+/* ---- demo: builds the same 11 bytes in the browser ---- */
+el('demo').onclick = () => {
+  document.body.classList.add('live');
+  el('state').textContent = 'demo (no hardware)';
+  let c = 0, t = 8.4, h = 71, w = 2.6, p = 934, tips = 0;
+  const tick = () => {
+    t += (Math.random()-.5)*.4; h += (Math.random()-.5)*.8;
+    w += (Math.random()-.5)*.6; p += (Math.random()-.5)*.2;
+    if (Math.random() < .04) tips++;
+    const b = new Uint8Array(PACKET_BYTES);
+    const dv = new DataView(b.buffer);
+    dv.setUint8(0, 1);
+    dv.setUint16(1, c++ & 0xFFFF, false);
+    dv.setInt16(3, Math.round(t*10), false);
+    dv.setUint8(5, Math.round(h));
+    dv.setUint16(6, Math.round(w*10), false);
+    dv.setUint16(8, tips, false);
+    dv.setUint8(10, Math.round(p) - 850);
+    const hex = [...b].map(x => x.toString(16).padStart(2,'0')).join('');
+    handleLine(hex);
+  };
+  tick();
+  setInterval(tick, 2000);
+  el('demo').disabled = true;
+};
+</script>
+</body>
+</html>
