@@ -5,13 +5,17 @@ Turns a line of hex from the sensor node into readable values, following
 docs/packet-format.md, and stores them in SQLite. Nothing here touches
 the serial port yet, so it all runs without hardware attached.
 
-Run it directly to check the decoder and the database against known
-packets:
+Run it with no arguments to check the decoder and the database against
+known packets:
     python receiver.py
+
+Run it with a serial port to read live packets from the node:
+    python receiver.py COM3
 """
 
 import sqlite3
 import struct
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -198,6 +202,88 @@ def find_gaps(conn):
     return gaps
 
 
+def run(port_name, baud=115200, db_path=DB_PATH):
+    """Read packets from a serial port and store them until Ctrl+C.
+
+    Only one program can hold a serial port at a time, so close the
+    Arduino Serial Monitor and the browser monitor page before starting.
+    """
+    # Imported here rather than at the top so the tests and the decoder
+    # still work on a machine without pyserial installed.
+    try:
+        import serial
+    except ImportError:
+        print("pyserial is not installed. Run: python -m pip install pyserial")
+        return
+
+    conn = open_db(db_path)
+
+    try:
+        # timeout means readline() gives up after 2 s and returns b"",
+        # so Ctrl+C is noticed promptly instead of blocking forever.
+        ser = serial.Serial(port_name, baud, timeout=2)
+    except serial.SerialException as exc:
+        print(f"Could not open {port_name}: {exc}")
+        print("Check the port in Device Manager, and close Serial Monitor.")
+        return
+
+    print(f"Listening on {port_name} at {baud} baud. Ctrl+C to stop.")
+    print(f"Writing to {db_path}")
+
+    stored = skipped = 0
+    last_counter = None
+
+    try:
+        while True:
+            # readline() returns raw bytes, e.g. b"0100...54\r\n".
+            # errors="ignore" drops the garbled characters the board emits
+            # while resetting, which are not valid text.
+            line = ser.readline().decode("ascii", errors="ignore").strip()
+
+            if not line:
+                continue          # timeout expired with no data
+
+            try:
+                reading = decode(line)
+            except PacketError as exc:
+                # One bad packet must not stop the receiver. Note it and
+                # keep going, or a single corrupt line costs every
+                # reading that would have followed.
+                skipped += 1
+                print(f"  skipped: {exc}")
+                continue
+
+            save(conn, reading)
+            stored += 1
+
+            # Warn about dropped packets as they happen, rather than
+            # finding out later. A counter going backwards is the node
+            # restarting, not a gap.
+            if last_counter is not None:
+                step = reading["counter"] - last_counter
+                if step > 1:
+                    print(f"  ** {step - 1} packet(s) missing "
+                          f"({last_counter} -> {reading['counter']})")
+                elif step < 0:
+                    print(f"  ** node restarted (counter back to "
+                          f"{reading['counter']})")
+            last_counter = reading["counter"]
+
+            print(f"#{reading['counter']:<6} "
+                  f"{reading['temp_c']:>6.1f} C  "
+                  f"{reading['humidity']:>3} %  "
+                  f"{reading['wind_ms']:>5.1f} m/s  "
+                  f"{reading['pressure_hpa']:>4} hPa  "
+                  f"{rain_inches(reading['rain_tips']):>5.2f} in")
+
+    except KeyboardInterrupt:
+        print()
+    finally:
+        ser.close()
+        conn.close()
+        print(f"Stopped. {stored} stored, {skipped} skipped.")
+
+
 # ---------------------------------------------------------------------
 # Self-tests. Run this file directly and every line should say PASS.
 # ---------------------------------------------------------------------
@@ -316,4 +402,7 @@ def _run_tests():
 
 
 if __name__ == "__main__":
-    _run_tests()
+    if len(sys.argv) > 1:
+        run(sys.argv[1])        # python receiver.py COM3
+    else:
+        _run_tests()
