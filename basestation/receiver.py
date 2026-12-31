@@ -2,15 +2,18 @@
 Base station receiver - packet decoding.
 
 Turns a line of hex from the sensor node into readable values, following
-docs/packet-format.md. Nothing here touches the serial port or the
-database yet; this is just the decoder, so it can be tested without any
-hardware attached.
+docs/packet-format.md, and stores them in SQLite. Nothing here touches
+the serial port yet, so it all runs without hardware attached.
 
-Run it directly to check the decoder against known packets:
+Run it directly to check the decoder and the database against known
+packets:
     python receiver.py
 """
 
+import sqlite3
 import struct
+from datetime import datetime, timezone
+from pathlib import Path
 
 # The packet layout as a struct format string. Each letter is one field,
 # in packet order, and the whole thing describes all 11 bytes at once.
@@ -37,6 +40,12 @@ TEMP_SCALE = 10
 WIND_SCALE = 10
 PRESSURE_OFFSET = 850
 INCHES_PER_TIP = 0.011
+
+# Database lives next to this file, so it does not matter which directory
+# the script is run from.
+HERE = Path(__file__).parent
+DB_PATH = HERE / "readings.db"
+SCHEMA_PATH = HERE / "schema.sql"
 
 
 class PacketError(Exception):
@@ -89,6 +98,104 @@ def decode(hex_line):
 def rain_inches(tips):
     """Bucket tips to inches. Stored as tips; converted only for display."""
     return tips * INCHES_PER_TIP
+
+
+def utc_now():
+    """Current time as an ISO 8601 UTC string, e.g. 2026-12-10T22:15:03Z.
+
+    UTC, not local time, because local time repeats an hour when the
+    clocks go back. The 2025 reference data has exactly that problem on
+    2 November, where 01:54 appears twice.
+
+    Stored as text, which SQLite has no date type for anyway. This format
+    sorts chronologically as a plain string, so "last 24 hours" queries
+    and ORDER BY both work without converting anything.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def open_db(db_path=DB_PATH, schema_path=SCHEMA_PATH):
+    """Open the database, creating the file and table if needed.
+
+    Safe to call every time the receiver starts: the schema uses
+    CREATE TABLE IF NOT EXISTS, so an existing database is left alone.
+    """
+    conn = sqlite3.connect(db_path)
+
+    # Return rows that can be read by column name rather than position,
+    # so code says row["temp_c"] instead of row[5] and does not break
+    # when a column is added.
+    conn.row_factory = sqlite3.Row
+
+    with open(schema_path) as f:
+        conn.executescript(f.read())
+    conn.commit()
+    return conn
+
+
+# Column order used for inserts. Defined once so the names and the
+# placeholders below cannot drift apart.
+COLUMNS = ["received_at", "version", "counter", "temp_c", "humidity",
+           "wind_ms", "rain_tips", "pressure_hpa", "rssi"]
+
+INSERT_SQL = (
+    f"INSERT INTO readings ({', '.join(COLUMNS)}) "
+    f"VALUES ({', '.join('?' * len(COLUMNS))})"
+)
+
+
+def save(conn, reading, received_at=None, rssi=None):
+    """Store one decoded reading. Returns its row id.
+
+    rssi is None over USB: the receiver has no radio, so signal strength
+    is genuinely unknown. NULL says that; 0 would claim 0 dBm.
+    """
+    values = (
+        received_at or utc_now(),
+        reading["version"],
+        reading["counter"],
+        reading["temp_c"],
+        reading["humidity"],
+        reading["wind_ms"],
+        reading["rain_tips"],
+        reading["pressure_hpa"],
+        rssi,
+    )
+
+    # The question marks are placeholders. Never build SQL by pasting
+    # values into the string: placeholders let SQLite handle quoting and
+    # types, and they are what stops SQL injection.
+    cur = conn.execute(INSERT_SQL, values)
+
+    # Without commit the insert sits in an open transaction and is thrown
+    # away when the program exits. This is the step people forget.
+    conn.commit()
+    return cur.lastrowid
+
+
+def recent(conn, limit=10):
+    """The most recent readings, newest first."""
+    return conn.execute(
+        "SELECT * FROM readings ORDER BY received_at DESC, id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+
+
+def find_gaps(conn):
+    """Packet numbers that appear to be missing.
+
+    The counter is not a reliable unique id: it wraps at 65535 and
+    restarts at 0 when the node reboots. So a decrease is treated as a
+    restart rather than a huge gap, and only a forward jump counts as
+    dropped packets.
+    """
+    rows = conn.execute("SELECT id, counter FROM readings ORDER BY id").fetchall()
+    gaps = []
+    for prev, curr in zip(rows, rows[1:]):
+        step = curr["counter"] - prev["counter"]
+        if step > 1:
+            gaps.append((prev["counter"], curr["counter"], step - 1))
+    return gaps
 
 
 # ---------------------------------------------------------------------
@@ -156,6 +263,53 @@ def _run_tests():
     # Rain conversion
     print("\nrain conversion")
     check("2 tips in inches", round(rain_inches(2), 3), 0.022)
+
+    # Database. Uses an in-memory database so running the tests never
+    # touches the real readings.db on disk.
+    print("\ndatabase")
+    conn = open_db(":memory:")
+
+    reading = decode("010020004D46001C000254")
+    row_id = save(conn, reading, received_at="2026-12-10T22:15:03Z")
+    check("insert returns id", row_id, 1)
+
+    row = recent(conn, 1)[0]
+    check("stored temperature", row["temp_c"], 7.7)
+    check("stored pressure", row["pressure_hpa"], 934)
+    check("stored timestamp", row["received_at"], "2026-12-10T22:15:03Z")
+    check("rssi is NULL", row["rssi"], None)
+
+    # Same counter twice must be allowed: the node restarting resets it.
+    save(conn, reading, received_at="2026-12-10T22:15:13Z")
+    check("duplicate counter allowed", len(recent(conn, 99)), 2)
+
+    # Humidity above 100 is physically impossible, so the table refuses it.
+    bad = dict(reading, humidity=150)
+    try:
+        save(conn, bad)
+        check("humidity 150 refused", "accepted", "refused")
+    except sqlite3.IntegrityError:
+        check("humidity 150 refused", "refused", "refused")
+
+    # Gap detection: 40, 41, 45 means three packets went missing.
+    gap_conn = open_db(":memory:")
+    for n in (40, 41, 45):
+        gap_conn.execute(
+            INSERT_SQL,
+            (utc_now(), 1, n, 7.7, 70, 2.8, 0, 934, None),
+        )
+    gap_conn.commit()
+    check("gap found", find_gaps(gap_conn), [(41, 45, 3)])
+
+    # A counter going backwards is a node restart, not 65000 lost packets.
+    restart_conn = open_db(":memory:")
+    for n in (300, 301, 0, 1):
+        restart_conn.execute(
+            INSERT_SQL,
+            (utc_now(), 1, n, 7.7, 70, 2.8, 0, 934, None),
+        )
+    restart_conn.commit()
+    check("restart is not a gap", find_gaps(restart_conn), [])
 
     print(f"\n{passed} passed, {failed} failed")
     return failed == 0
