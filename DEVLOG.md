@@ -7,6 +7,20 @@ Dates marked *(approx)* are reconstructed from file timestamps rather
 than notes, so they may be off by a few days.
 
 ---
+## 2026-12-31
+
+**Base station storing data.** `basestation/receiver.py` reads the serial
+port, decodes v1 packets and writes them to SQLite. 43 rows captured in a
+first run, counters sequential with no gaps. 29 self-tests cover the
+decoder, the schema constraints and gap detection; the database tests run
+in memory so they never touch readings.db.
+
+Design notes: timestamps are UTC ISO 8601 so they sort as text and cannot
+repeat an hour. The packet counter is not a unique key (it wraps at 65535
+and resets on reboot), so rows get their own auto-numbered id and the
+counter is used only for gap detection. rssi is nullable because over USB
+there is no radio, and NULL says "unknown" where 0 would claim 0 dBm.
+
 
 ## 2026-12-10
 
