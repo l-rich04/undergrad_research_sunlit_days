@@ -16,7 +16,7 @@ Run it with a serial port to read live packets from the node:
 import sqlite3
 import struct
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # The packet layout as a struct format string. Each letter is one field,
@@ -50,6 +50,11 @@ INCHES_PER_TIP = 0.011
 HERE = Path(__file__).parent
 DB_PATH = HERE / "readings.db"
 SCHEMA_PATH = HERE / "schema.sql"
+
+# How long without a packet before the node counts as not reporting.
+# The test sketch sends every 2 s; the real node will be far slower, so
+# this is a placeholder to revisit once the transmit interval is settled.
+STALE_AFTER_SECONDS = 120
 
 
 class PacketError(Exception):
@@ -183,6 +188,65 @@ def recent(conn, limit=10):
         "SELECT * FROM readings ORDER BY received_at DESC, id DESC LIMIT ?",
         (limit,),
     ).fetchall()
+
+
+def latest(conn):
+    """The single most recent reading, or None if the table is empty."""
+    row = conn.execute(
+        "SELECT * FROM readings ORDER BY received_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def readings_since(conn, hours=24, limit=5000):
+    """Readings from the last N hours, oldest first (chart order).
+
+    Compares ISO 8601 UTC strings directly. That works because the format
+    is fixed-width and zero-padded, so lexical order matches chronological
+    order. It is the reason the timestamp format was chosen.
+
+    limit caps the response: at one packet every two seconds, 24 hours is
+    43,200 rows, which is more than any chart needs.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)
+              ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute(
+        "SELECT * FROM readings WHERE received_at >= ? "
+        "ORDER BY received_at, id LIMIT ?",
+        (cutoff, limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def status_summary(conn, stale_after=STALE_AFTER_SECONDS):
+    """Is the node alive, and when did it last report?
+
+    "Alive" is a judgment, not a fact: it depends on how often the node is
+    meant to transmit. STALE_AFTER_SECONDS holds that assumption in one
+    place so it can be changed when the real transmit interval is decided.
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) AS n, MAX(received_at) AS last FROM readings"
+    ).fetchone()
+
+    total, last_seen = row["n"], row["last"]
+    if not total:
+        return {"packets": 0, "last_seen": None, "age_seconds": None,
+                "alive": False, "gaps": [], "missing_packets": 0}
+
+    age = (datetime.now(timezone.utc)
+           - datetime.strptime(last_seen, "%Y-%m-%dT%H:%M:%SZ")
+             .replace(tzinfo=timezone.utc)).total_seconds()
+
+    gaps = find_gaps(conn)
+    return {
+        "packets": total,
+        "last_seen": last_seen,
+        "age_seconds": round(age),
+        "alive": age <= stale_after,
+        "gaps": [{"after": a, "before": b, "missing": n} for a, b, n in gaps],
+        "missing_packets": sum(n for _, _, n in gaps),
+    }
 
 
 def find_gaps(conn):
@@ -386,6 +450,29 @@ def _run_tests():
         )
     gap_conn.commit()
     check("gap found", find_gaps(gap_conn), [(41, 45, 3)])
+
+    # Query helpers used by the API.
+    print("\nqueries for the API")
+    q = open_db(":memory:")
+    check("latest on empty table", latest(q), None)
+    check("status on empty table", status_summary(q)["alive"], False)
+
+    old = (datetime.now(timezone.utc) - timedelta(hours=30)
+           ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_t = (datetime.now(timezone.utc) - timedelta(minutes=5)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    save(q, decode("010020004D46001C000254"), received_at=old)
+    save(q, decode("010021004F46001A000254"), received_at=recent_t)
+
+    check("latest picks newest", latest(q)["received_at"], recent_t)
+    check("24h window excludes old", len(readings_since(q, 24)), 1)
+    check("48h window includes old", len(readings_since(q, 48)), 2)
+
+    st = status_summary(q)
+    check("status counts all rows", st["packets"], 2)
+    check("status age is minutes", 250 < st["age_seconds"] < 350, True)
+    check("5 min old is alive", status_summary(q, stale_after=600)["alive"], True)
+    check("5 min old is stale", status_summary(q, stale_after=60)["alive"], False)
 
     # A counter going backwards is a node restart, not 65000 lost packets.
     restart_conn = open_db(":memory:")
